@@ -2,11 +2,13 @@
 
 set -euo pipefail  # exit on error, undefined vars, and pipe failures
 
-# --- OS check -----------------------------------------------------------
-# Debian-based systems build Nextcloud from source below.
-# Fedora's repos already ship an up-to-date client, so `dnf upgrade` covers it.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_SCRIPT="$SCRIPT_DIR/../install/nextcloud.sh"
+PKG_NAME="nextcloud-desktop-custom"
 
+# --- OS check -----------------------------------------------------------
+# Debian-based systems build Nextcloud from source (via the install script).
+# Fedora's repos already ship an up-to-date client, so `dnf upgrade` covers it.
 if [[ -z "${UPDATE_OS:-}" ]]; then
     source "$SCRIPT_DIR/../lib/detect-os.sh"
     UPDATE_OS="$(detect_os)"
@@ -17,109 +19,49 @@ if [[ "$UPDATE_OS" != "debian" ]]; then
     exit 0
 fi
 
-# --- Qt configuration ---------------------------------------------------
-QT_VERSION="6.10.0"
-QT_ARCH="linux_gcc_64"          # aqtinstall arch name
-QT_SUBDIR="gcc_64"              # resulting subfolder name under the version dir
-QT_ROOT="$HOME/Qt"              # reasonable, non-sudo install location
-QT_PREFIX="$QT_ROOT/$QT_VERSION/$QT_SUBDIR"
-QT_MODULES=(qtwebsockets qt5compat)   # add/remove modules as the build needs them
-
-ensure_qt() {
-    local cmake_cfg="$QT_PREFIX/lib/cmake/Qt6/Qt6Config.cmake"
-    local websockets_cfg="$QT_PREFIX/lib/cmake/Qt6WebSockets/Qt6WebSocketsConfig.cmake"
-
-    if [[ -f "$cmake_cfg" && -f "$websockets_cfg" ]]; then
-        echo "Qt $QT_VERSION (with WebSockets) already present at $QT_PREFIX"
-        return
-    fi
-
-    echo "Qt $QT_VERSION with required modules not found at $QT_PREFIX — installing..."
-
-    if ! command -v aqt &>/dev/null && ! python3 -m aqt --help &>/dev/null 2>&1; then
-        echo "Installing aqtinstall..."
-        pip install --user aqtinstall --break-system-packages
-    fi
-
-    local AQT_CMD="aqt"
-    command -v aqt &>/dev/null || AQT_CMD="python3 -m aqt"
-
-    mkdir -p "$QT_ROOT"
-    $AQT_CMD install-qt linux desktop "$QT_VERSION" "$QT_ARCH" \
-        -O "$QT_ROOT" \
-        -m "${QT_MODULES[@]}"
-
-    if [[ ! -f "$cmake_cfg" ]]; then
-        echo "Qt install finished but Qt6Config.cmake not found at expected path: $cmake_cfg"
-        exit 1
-    fi
-    if [[ ! -f "$websockets_cfg" ]]; then
-        echo "Qt install finished but WebSockets module config not found at expected path: $websockets_cfg"
-        exit 1
-    fi
-
-    echo "Qt $QT_VERSION installed successfully at $QT_PREFIX"
-}
-
-# --- Nextcloud client binary detection ----------------------------------
-if command -v nextcloudcmd &>/dev/null; then
-    NEXTCLOUD_BIN="nextcloudcmd"
-elif command -v nextcloud &>/dev/null; then
-    NEXTCLOUD_BIN="nextcloud"
-else
-    echo "Nextcloud is not installed. Skipping update."
-    exit 0
+if [[ ! -f "$INSTALL_SCRIPT" ]]; then
+    echo "ERROR: Install script not found: $INSTALL_SCRIPT"
+    exit 1
 fi
 
-# Check installed Nextcloud version
-installed_nextcloud_version=$("$NEXTCLOUD_BIN" --version 2>/dev/null | grep -oP '[\d]+\.[\d]+\.[\d]+' | head -1)
-
-# Find the latest Nextcloud version on GitHub
-latest_nextcloud_version=$(curl -s https://api.github.com/repos/nextcloud-releases/desktop/releases/latest | \
-    jq -r '.tag_name' | sed 's/^v//')
-
-# Print installed and latest Nextcloud versions
-echo "Installed Nextcloud version: $installed_nextcloud_version"
-echo "Latest Nextcloud version:    $latest_nextcloud_version"
-
-# Compare versions and update if necessary
-if [ "$latest_nextcloud_version" != "$installed_nextcloud_version" ]; then
-    echo "Updating Nextcloud from $installed_nextcloud_version to $latest_nextcloud_version..."
-
-    ensure_qt
-
-    build_dir="/tmp/Nextcloud-build"
-    mkdir -p "$build_dir"
-
-    source_url="https://github.com/nextcloud-releases/desktop/archive/refs/tags/v${latest_nextcloud_version}.tar.gz"
-
-    echo "Downloading source..."
-    wget -O "$build_dir/source.tar.gz" "$source_url"
-
-    echo "Extracting..."
-    tar -xzf "$build_dir/source.tar.gz" -C "$build_dir"
-
-    source_dir="$build_dir/desktop-${latest_nextcloud_version}"
-
-    echo "Building..."
-    mkdir -p "$source_dir/build"
-    cd "$source_dir/build"
-
-    cmake \
-        -DCMAKE_PREFIX_PATH="$QT_PREFIX;/usr/lib/cmake/Qt6Keychain;/usr/lib/cmake/Qt6Core5Compat;/usr/lib/cmake/KIO;/usr/lib/cmake/CMocka" \
-        -DQT_DEBUG_FIND_PACKAGE=ON \
-        ..
-
-    make -j"$(nproc)"
-
-    echo "Installing..."
-    sudo make install
-
-    # cd away before cleanup so the shell isn't left in a deleted directory
-    cd /tmp
-    rm -rf "$build_dir"
-
-    echo "Nextcloud updated to $latest_nextcloud_version successfully."
+# --- Installed version ----------------------------------------------------
+# Prefer the package database (our .deb), fall back to asking the binary.
+installed_version=""
+if dpkg-query -W -f='${Status}' "$PKG_NAME" 2>/dev/null | grep -q "install ok installed"; then
+    installed_version="$(dpkg-query -W -f='${Version}' "$PKG_NAME")"
 else
-    echo "Nextcloud is already up-to-date (version $installed_nextcloud_version)."
+    for bin in nextcloud nextcloudcmd; do
+        if command -v "$bin" &>/dev/null; then
+            installed_version="$("$bin" --version 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || true)"
+            break
+        fi
+    done
+
+    if ! command -v nextcloud &>/dev/null && ! command -v nextcloudcmd &>/dev/null; then
+        echo "Nextcloud is not installed. Skipping update."
+        exit 0
+    fi
+fi
+
+# --- Latest version ---------------------------------------------------------
+latest_version="$(curl -fsSL https://api.github.com/repos/nextcloud-releases/desktop/releases/latest \
+    | jq -r '.tag_name // empty' | sed 's/^v//')" || true
+
+if [[ -z "$latest_version" ]]; then
+    echo "ERROR: Could not fetch latest Nextcloud version (network problem or GitHub API rate limit)."
+    exit 1
+fi
+
+echo "Installed Nextcloud version: ${installed_version:-unknown}"
+echo "Latest Nextcloud version:    $latest_version"
+
+# Same mapping the install script uses for the .deb version
+latest_deb_version="${latest_version//-/~}"
+
+# --- Compare and update -------------------------------------------------------
+if [[ -z "$installed_version" ]] || dpkg --compare-versions "$latest_deb_version" gt "$installed_version"; then
+    echo "Updating Nextcloud to $latest_version..."
+    bash "$INSTALL_SCRIPT"
+else
+    echo "Nextcloud is already up-to-date (version $installed_version)."
 fi
