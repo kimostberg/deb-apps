@@ -2,6 +2,21 @@
 
 set -euo pipefail  # exit on error, undefined vars, and pipe failures
 
+# --- OS check -----------------------------------------------------------
+# Debian-based systems build Nextcloud from source below.
+# Fedora's repos already ship an up-to-date client, so `dnf upgrade` covers it.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -z "${UPDATE_OS:-}" ]]; then
+    source "$SCRIPT_DIR/../lib/detect-os.sh"
+    UPDATE_OS="$(detect_os)"
+fi
+
+if [[ "$UPDATE_OS" != "debian" ]]; then
+    echo "Nextcloud: handled by the system package manager on $UPDATE_OS. Skipping."
+    exit 0
+fi
+
 # --- Qt configuration ---------------------------------------------------
 QT_VERSION="6.10.0"
 QT_ARCH="linux_gcc_64"          # aqtinstall arch name
