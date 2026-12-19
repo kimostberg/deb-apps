@@ -31,32 +31,10 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Detect OS
 # ---------------------------------------------------------------------------
-detect_os() {
-    [[ -r /etc/os-release ]] || { echo "unknown"; return; }
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    for id in ${ID:-} ${ID_LIKE:-}; do
-        case "$id" in
-            fedora|rhel) echo "fedora"; return ;;
-            debian|ubuntu) echo "debian"; return ;;
-        esac
-    done
-    echo "unknown"
-}
-
+source "$SCRIPT_DIR/lib/detect-os.sh"
 OS="$(detect_os)"
+export UPDATE_OS="$OS"
 OS_SCRIPT="$SCRIPT_DIR/os/$OS.sh"
-
-if [[ ! -f "$OS_SCRIPT" ]]; then
-    echo "[!] Unsupported or undetected OS (no script for '$OS')."
-    exit 1
-fi
-
-# Atomic Fedora variants (Silverblue, Kinoite, ...) use rpm-ostree, not dnf
-if [[ "$OS" == "fedora" && -e /run/ostree-booted ]]; then
-    echo "[!] Fedora Atomic detected. os/fedora.sh uses dnf and is not suitable."
-    exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # 3. sudo credential caching (once, for all child scripts)
