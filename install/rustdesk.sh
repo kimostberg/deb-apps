@@ -1,99 +1,92 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Assign a random value to the password variable
-rustdesk_pw=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 16 | head -n 1)
-
-# Get your config string from your Web portal and Fill Below
+# Config string from your RustDesk web portal
 rustdesk_cfg="Qfi0zayZXRLd3VJR2aYdFN14EUUZTcOh0UDNza1EzVFdHaUZ0YWljbSlmWNNHUiojI5V2aiwiIiojIpBXYiwiIiojI5FGblJnIsIycu9Wa0VHbvNnLqR3aus2clRGdzVnciojI0N3boJye"
 
-################################### Please Do Not Edit Below This Line #########################################
+# Random 16-char password
+rustdesk_pw=$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 16 || true)
 
-# Check if the script is being run as root
+# ---------------------------------------------------------------------------
 if [[ $EUID -ne 0 ]]; then
     echo "This script must be run as root."
     exit 1
 fi
 
-# Identify OS
-if [ -f /etc/os-release ]; then
-    # freedesktop.org and systemd
-    . /etc/os-release
-    OS=$NAME
-    VER=$VERSION_ID
-
-    UPSTREAM_ID=${ID_LIKE,,}
-
-    # Fallback to ID_LIKE if ID was not 'ubuntu' or 'debian'
-    if [ "${UPSTREAM_ID}" != "debian" ] && [ "${UPSTREAM_ID}" != "ubuntu" ]; then
-        UPSTREAM_ID="$(echo ${ID_LIKE,,} | sed s/\"//g | cut -d' ' -f1)"
-    fi
-
-elif type lsb_release >/dev/null 2>&1; then
-    # linuxbase.org
-    OS=$(lsb_release -si)
-    VER=$(lsb_release -sr)
-elif [ -f /etc/lsb-release ]; then
-    # For some versions of Debian/Ubuntu without lsb_release command
-    . /etc/lsb-release
-    OS=$DISTRIB_ID
-    VER=$DISTRIB_RELEASE
-elif [ -f /etc/debian_version ]; then
-    # Older Debian, Ubuntu, etc.
-    OS=Debian
-    VER=$(cat /etc/debian_version)
-elif [ -f /etc/SuSE-release ]; then
-    # Older SuSE etc.
-    OS=SuSE
-    VER=$(cat /etc/SuSE-release)
-elif [ -f /etc/redhat-release ]; then
-    # Older Red Hat, CentOS, etc.
-    OS=RedHat
-    VER=$(cat /etc/redhat-release)
-else
-    # Fall back to uname, e.g. "Linux <version>", also works for BSD, etc.
-    OS=$(uname -s)
-    VER=$(uname -r)
-fi
-
-# Install RustDesk
-
-VERSION=$(curl -s "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" | grep -o '"tag_name": "[^"]*' | grep -o '[^"]*$')
-
-echo "Installing RustDesk version: $VERSION"
-if [ "${ID}" = "debian" ] || [ "$OS" = "Ubuntu" ] || [ "$OS" = "Debian" ] || [ "${UPSTREAM_ID}" = "ubuntu" ] || [ "${UPSTREAM_ID}" = "debian" ]; then
-    wget https://github.com/rustdesk/rustdesk/releases/download/$VERSION/rustdesk-$VERSION-x86_64.deb
-    apt-get install -fy ./rustdesk-$VERSION-x86_64.deb > null
-elif [ "$OS" = "CentOS" ] || [ "$OS" = "RedHat" ] || [ "$OS" = "Fedora Linux" ] || [ "${UPSTREAM_ID}" = "rhel" ] || [ "$OS" = "Almalinux" ] || [ "$OS" = "Rocky*" ] ; then
-    wget https://github.com/rustdesk/rustdesk/releases/download/$VERSION/rustdesk-$VERSION-0.x86_64.rpm
-    yum localinstall ./rustdesk-$VERSION-0.x86_64.rpm -y > null
-else
-    echo "Unsupported OS"
-    # here you could ask the user for permission to try and install anyway
-    # if they say yes, then do the install
-    # if they say no, exit the script
+if [[ "$(uname -m)" != "x86_64" ]]; then
+    echo "ERROR: Unsupported architecture $(uname -m)."
     exit 1
 fi
 
-# Run the rustdesk command with --get-id and store the output in the rustdesk_id variable
-rustdesk_id=$(rustdesk --get-id)
+command -v curl &>/dev/null || { echo "ERROR: curl is required."; exit 1; }
 
-# Apply new password to RustDesk
-rustdesk --password $rustdesk_pw &> /dev/null
+# Detect package family from /etc/os-release
+detect_family() {
+    [[ -r /etc/os-release ]] || { echo "unknown"; return; }
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    for id in ${ID:-} ${ID_LIKE:-}; do
+        case "$id" in
+            debian|ubuntu)       echo "deb"; return ;;
+            fedora|rhel|centos)  echo "rpm"; return ;;
+        esac
+    done
+    echo "unknown"
+}
 
-rustdesk --config $rustdesk_cfg
+family="$(detect_family)"
+if [[ "$family" == "unknown" ]]; then
+    echo "ERROR: Unsupported OS."
+    exit 1
+fi
 
+# Find the latest release and the matching package URL
+api_json=$(curl -fsS https://api.github.com/repos/rustdesk/rustdesk/releases/latest) \
+    || { echo "ERROR: Could not reach the GitHub API (rate limit or network)."; exit 1; }
+
+version=$(echo "$api_json" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+package_url=$(echo "$api_json" \
+    | grep -oE "https://[^\"]*/rustdesk-[^\"/]*x86_64\.${family}\"" \
+    | head -1 | tr -d '"' || true)
+
+if [[ -z "$package_url" ]]; then
+    echo "ERROR: No x86_64 .$family asset found in release ${version:-unknown}."
+    exit 1
+fi
+
+echo "Installing RustDesk version: $version"
+echo "Package: $package_url"
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+package="$tmp_dir/${package_url##*/}"
+
+curl -fL -o "$package" "$package_url"
+
+case "$family" in
+    deb) apt-get install -y "$package" ;;
+    rpm) dnf install -y "$package" ;;
+esac
+
+# Configure
+systemctl enable --now rustdesk
+rustdesk --password "$rustdesk_pw" &>/dev/null || echo "[!] Could not set password."
+rustdesk --config "$rustdesk_cfg"
 systemctl restart rustdesk
 
+# The service needs a moment before it can report an ID
+rustdesk_id=""
+for _ in {1..10}; do
+    rustdesk_id=$(rustdesk --get-id 2>/dev/null | tail -n1 || true)
+    [[ -n "$rustdesk_id" ]] && break
+    sleep 1
+done
+
 echo "..............................................."
-# Check if the rustdesk_id is not empty
-if [ -n "$rustdesk_id" ]; then
+if [[ -n "$rustdesk_id" ]]; then
     echo "RustDesk ID: $rustdesk_id"
 else
     echo "Failed to get RustDesk ID."
 fi
-
-# Echo the value of the password variable
 echo "Password: $rustdesk_pw"
 echo "..............................................."
-
-nohup rustdesk &
