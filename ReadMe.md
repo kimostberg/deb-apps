@@ -1,5 +1,7 @@
 # lin-apps
 
+Updates system packages, Flatpaks, and a few repo-less apps (Zoom, RustDesk) on Debian/Fedora.
+
 ## Installation
 
 Clone the repository:
